@@ -816,11 +816,85 @@ def _parse_pnpm_lock_entries(content: str) -> List[Tuple[str, Dict[str, Any]]]:
         except Exception:
             pass
 
-    # Lightweight regex fallback if YAML has syntax quirks
-    for m in re.finditer(r"^\s{2,4}['\"]?(/[^\s:'\"]+|(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+@[^\s:'\"]+)['\"]?\s*:", content, re.MULTILINE | re.IGNORECASE):
-        name = _parse_pnpm_pkg_key(m.group(1))
-        if name:
-            entries.append((name, {}))
+    # Lightweight line/regex fallback when PyYAML is unavailable or YAML has syntax quirks
+    pkg_key_re = re.compile(
+        r"^(\s{2,4})['\"]?(/[^\s:'\"]+|(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+@[^\s:'\"]+)['\"]?\s*:",
+        re.IGNORECASE,
+    )
+    tarball_re = re.compile(r"\btarball\s*:\s*['\"]?([^'\"}\s,#]+)", re.IGNORECASE)
+    integrity_re = re.compile(r"\bintegrity\s*:\s*['\"]?([^'\"}\s,#]+)", re.IGNORECASE)
+    directory_re = re.compile(r"\bdirectory\s*:\s*['\"]?([^'\"}\s,#]+)", re.IGNORECASE)
+    importer_dep_re = re.compile(
+        r"^\s{4,8}['\"]?((?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+)['\"]?\s*:\s*(.*)$",
+        re.IGNORECASE,
+    )
+    url_ver_re = re.compile(
+        r"['\"]?((?:https?://|git\+|file:|link:|npm:)[^'\"}\s,#]+)",
+        re.IGNORECASE,
+    )
+
+    section = ""
+    cur_pkg_name: Optional[str] = None
+    cur_pkg_indent = 0
+    cur_entry: Dict[str, Any] = {}
+    cur_imp_dep: Optional[str] = None
+
+    def _flush_pkg() -> None:
+        nonlocal cur_pkg_name, cur_entry
+        if cur_pkg_name and cur_entry:
+            entries.append((cur_pkg_name, cur_entry))
+        cur_pkg_name = None
+        cur_entry = {}
+
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0 and ":" in stripped:
+            _flush_pkg()
+            cur_imp_dep = None
+            section = stripped.split(":", 1)[0].strip().strip("'\"").lower()
+            continue
+
+        if section in ("packages", ""):
+            m_pkg = pkg_key_re.match(raw_line)
+            if m_pkg:
+                _flush_pkg()
+                cur_pkg_name = _parse_pnpm_pkg_key(m_pkg.group(2))
+                cur_pkg_indent = len(m_pkg.group(1))
+                continue
+            if cur_pkg_name and indent > cur_pkg_indent:
+                m_tb = tarball_re.search(raw_line)
+                if m_tb:
+                    cur_entry["resolved"] = m_tb.group(1).strip()
+                m_int = integrity_re.search(raw_line)
+                if m_int:
+                    cur_entry["integrity"] = m_int.group(1).strip()
+                if directory_re.search(raw_line):
+                    cur_entry["link"] = True
+        elif section == "importers":
+            m_dep = importer_dep_re.match(raw_line)
+            if m_dep:
+                dep_key = m_dep.group(1).strip().lower()
+                rest = m_dep.group(2).strip()
+                if dep_key in ("dependencies", "devdependencies", "optionaldependencies", "specifier"):
+                    cur_imp_dep = None
+                elif dep_key == "version" and cur_imp_dep:
+                    m_url = url_ver_re.search(rest)
+                    if m_url:
+                        entries.append((cur_imp_dep, {"version": m_url.group(1).strip()}))
+                else:
+                    cur_imp_dep = dep_key
+                    m_url = url_ver_re.search(rest)
+                    if m_url:
+                        entries.append((cur_imp_dep, {"version": m_url.group(1).strip()}))
+            elif cur_imp_dep and stripped.lower().startswith("version:"):
+                m_url = url_ver_re.search(stripped.split(":", 1)[1])
+                if m_url:
+                    entries.append((cur_imp_dep, {"version": m_url.group(1).strip()}))
+
+    _flush_pkg()
     return entries
 
 
