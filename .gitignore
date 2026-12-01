@@ -41,3 +41,5 @@ benchmark/**/combined/
 *.zip
 
 generated_evasion/
+generated_heldout/
+benign_l3_data/
