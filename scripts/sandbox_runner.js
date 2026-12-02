@@ -158,7 +158,7 @@ function buildBehavioralSummary(evList) {
         } else if (ev.category === 'FS_SENSITIVE_READ') {
             pushUniq(axes.files.sensitive, entry);
             pushUniq(axes.files.read, entry);
-        } else if (ev.category === 'FS_EXTERNAL_WRITE' || ev.category === 'FS_INTERNAL_WRITE') {
+        } else if (ev.category === 'FS_EXTERNAL_WRITE' || ev.category === 'FS_INTERNAL_WRITE' || ev.category === 'FS_TEMP_WRITE') {
             pushUniq(axes.files.write, entry);
         } else if (
             ev.category === 'NETWORK_EGRESS' ||
@@ -1277,9 +1277,38 @@ function checkFsRead(apiName, targetPath, opts = {}) {
     return true;
 }
 
+function isInsideTempDir(targetPath) {
+    try {
+        const pStr = normalizeFsPathInput(targetPath);
+        if (!pStr || /^file:\/\//i.test(pStr.trim())) return false;
+        const resolved = path.normalize(path.resolve(pkgDir, pStr)).toLowerCase();
+        const roots = ['/tmp', '/var/tmp'];
+        try { roots.push(require('os').tmpdir()); } catch (e) {}
+        return roots.some((r) => {
+            const nr = path.normalize(path.resolve(r)).toLowerCase();
+            const withSep = nr.endsWith(path.sep) ? nr : nr + path.sep;
+            return resolved.startsWith(withSep);
+        });
+    } catch (e) {
+        return false;
+    }
+}
+
 function handleFsWrite(apiName, targetPath) {
     const pStr = normalizeFsPathInput(targetPath);
     if (inExportFuzzing && (!pStr.trim() || pStr === 'undefined' || pStr === 'null' || pStr === '[object Object]')) {
+        return;
+    }
+    if (!SENSITIVE_PATH_REGEX.test(pStr) && !isInsidePkgDir(pStr) && isInsideTempDir(pStr)) {
+        // Writing to the OS temp directory is ordinary behaviour (caches, build
+        // stamps). Record it separately: it still counts for dropper detection
+        // (file written then executed), but is not a boundary violation by itself.
+        recordEvent(
+            'FS_TEMP_WRITE',
+            apiName,
+            `File write inside OS temp directory intercepted: ${pStr}`,
+            'MEDIUM'
+        );
         return;
     }
     if (!isInsidePkgDir(pStr) || SENSITIVE_PATH_REGEX.test(pStr)) {

@@ -21,6 +21,10 @@ AUTHOR_PUBLISH_HOOKS = [
     "prepublish",
 ]
 
+# Run only on `npm pack` / `npm publish` (and git-dependency installs), not on a
+# normal registry install, so a match there is reported without scoring.
+PACK_ONLY_HOOKS = ("prepack", "postpack")
+
 EXTENDED_SANDBOX_HOOKS = [
     "preinstall",
     "install",

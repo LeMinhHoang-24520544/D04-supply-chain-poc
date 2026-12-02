@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 from .constants import (
     AUTHOR_PUBLISH_HOOKS,
+    PACK_ONLY_HOOKS,
     COMMON_ENGLISH_PACKAGE_WORDS,
     HIGH_CONF_AUX_MALWARE_RE,
     MALICIOUS_EXFIL_ENDPOINT_REGEX,
@@ -502,7 +503,17 @@ def analyze_manifest_structured(
                 resolve_script_fn=resolve_script_fn,
             )
             inline_js_snippets.extend(cls.inline_js_snippets)
-            if cls.hard_patterns:
+            if cls.hard_patterns and hook in PACK_ONLY_HOOKS:
+                # prepack/postpack run on `npm pack` / `npm publish` (and for git
+                # dependencies), never when a package is installed from a registry.
+                # Report, but do not score.
+                findings.append({
+                    "layer": "Layer 1 - Manifest",
+                    "rule": f"Pack-time Hook (not run on registry install): {hook}",
+                    "severity": "INFO",
+                    "detail": f"'{hook}' hook matches: {'; '.join(cls.hard_patterns)[:300]}",
+                })
+            elif cls.hard_patterns:
                 has_hard_evidence = True
                 has_suspicious_install_hook = True
                 install_entry_files.update(cls.local_js_targets)

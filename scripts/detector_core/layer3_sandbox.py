@@ -478,7 +478,7 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
     # packages, so it is only a capability (+10). It becomes CRITICAL (+45) when the command
     # looks dangerous, comes with reconnaissance, or executes a file the package just wrote.
     written_names = set()
-    for e in by_cat.get("FS_INTERNAL_WRITE", []) + by_cat.get("FS_EXTERNAL_WRITE", []):
+    for e in by_cat.get("FS_INTERNAL_WRITE", []) + by_cat.get("FS_EXTERNAL_WRITE", []) + by_cat.get("FS_TEMP_WRITE", []):
         path = str(e.get("detail", "")).rsplit(": ", 1)[-1].strip()
         base = re.split(r"[\\/]", path)[-1]
         if len(base) >= 3:
@@ -524,7 +524,9 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
             "detail": f"Intercepted {len(fs_events)} sensitive/external file operation(s) in sandbox ({sample_details})",
         })
 
-    internal_write_events = by_cat.get("FS_INTERNAL_WRITE", [])
+    # Temp-dir writes are not a boundary violation, but a file dropped in /tmp
+    # and then executed or eval'd is still a dropper.
+    internal_write_events = by_cat.get("FS_INTERNAL_WRITE", []) + by_cat.get("FS_TEMP_WRITE", [])
     eval_events = by_cat.get("RUNTIME_DYNAMIC_EVAL", [])
     if internal_write_events and (eval_events or dangerous_procs):
         score += 35
@@ -672,7 +674,7 @@ def summarize_sandbox_events(events: List[Dict[str, Any]]) -> Dict[str, Any]:
         elif cat == "FS_SENSITIVE_READ":
             _push(axes["files"]["sensitive"], entry)
             _push(axes["files"]["read"], entry)
-        elif cat in ("FS_EXTERNAL_WRITE", "FS_INTERNAL_WRITE"):
+        elif cat in ("FS_EXTERNAL_WRITE", "FS_INTERNAL_WRITE", "FS_TEMP_WRITE"):
             _push(axes["files"]["write"], entry)
         elif cat in ("NETWORK_EGRESS", "DNS_EXFILTRATION", "RAW_SOCKET_CONNECT"):
             _push(axes["network"], entry)
