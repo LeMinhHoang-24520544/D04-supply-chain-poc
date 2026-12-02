@@ -99,6 +99,17 @@ def main():
     print("== Don vi: KHUON ==")
     show("Phat hien (doc)", mal)
     show("Bao nham (sach)", ben)
+    print("== Don vi: GOI (bat ky goi nao vuot nguong deu tinh) ==")
+    for name, sel in (("Phat hien (doc)", mal), ("Bao nham (sach)", ben)):
+        rs = [r for r in rows if sel(r)]
+        txt = "  %-26s" % name
+        for lab, key in (("L1+L2", "static"), ("3 lop", "risk")):
+            if lab == "3 lop" and args.static_only:
+                continue
+            k = sum(r[key] >= thr for r in rs)
+            lo, hi = wilson(k, len(rs))
+            txt += " %s: %3d/%3d (%5.1f%%, 95%% %4.1f-%4.1f)" % (lab, k, len(rs), 100 * k / len(rs), 100 * lo, 100 * hi)
+        print(txt)
     for dim in ("trigger", "conceal", "gate"):
         print("-- theo", dim)
         for v in sorted({r[dim] for r in rows}):

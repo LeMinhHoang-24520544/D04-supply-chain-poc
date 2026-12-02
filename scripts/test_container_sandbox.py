@@ -139,3 +139,40 @@ def test_off_mode_runs_nothing(monkeypatch, tmp_path):
 
     score, findings = l3.analyze_behavioral_sandbox(RUNNER, _pkg(tmp_path), {}, run_sandbox_fn=boom)
     assert score == 0 and findings[0]["rule"] == "Sandbox Disabled"
+
+
+def _spawn(cmd, api="child_process.execSync", phase="install"):
+    return {"category": "CHILD_PROCESS_SPAWN", "api": api, "detail": "Executed synchronous shell command: " + cmd,
+            "severity": "CRITICAL", "phase": phase}
+
+
+def test_plain_spawn_is_low_capability_only():
+    score, findings = l3.score_sandbox_events([_spawn("git --version")])
+    assert score == 10 and findings[0]["severity"] == "LOW"
+
+
+def test_plain_spawn_plus_cache_write_stays_below_threshold():
+    ev = [_spawn("git --version"),
+          {"category": "FS_INTERNAL_WRITE", "api": "fs.writeFileSync",
+           "detail": "File write inside package directory intercepted: /pkg/.cache/data.json", "severity": "MEDIUM"}]
+    assert l3.score_sandbox_events(ev)[0] < 35
+
+
+@pytest.mark.parametrize("cmd", ["curl -s http://127.0.0.1:9/x", "sh -c 'echo hi'", "wget http://x.test/a"])
+def test_dangerous_spawn_is_critical(cmd):
+    score, findings = l3.score_sandbox_events([_spawn(cmd)])
+    assert score >= 45 and any(f["rule"] == "Runtime Child Process / Shell Spawn" for f in findings)
+
+
+def test_spawn_with_recon_is_critical():
+    ev = [_spawn("git --version"),
+          {"category": "ENV_HARVESTING", "api": "process.env", "detail": "NPM_TOKEN", "severity": "HIGH"}]
+    assert l3.score_sandbox_events(ev)[0] >= 35
+
+
+def test_running_a_dropped_file_is_critical():
+    ev = [{"category": "FS_EXTERNAL_WRITE", "api": "fs.writeFileSync",
+           "detail": "Attempted to write/modify file outside package boundary: /tmp/stage2_a1.js", "severity": "CRITICAL"},
+          _spawn("/tmp/stage2_a1.js", api="child_process.spawn")]
+    score, findings = l3.score_sandbox_events(ev)
+    assert any(f["rule"] == "Runtime Child Process / Shell Spawn" for f in findings) and score >= 85

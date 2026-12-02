@@ -465,14 +465,43 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
         or has_recon_ctx
         or DANGEROUS_SHELL_ARG_REGEX.search(str(e.get("detail", "")))
     ]
-    if proc_events:
+    # A plain spawn (git --version, node-gyp, uname-less tool calls) is common in legitimate
+    # packages, so it is only a capability (+10). It becomes CRITICAL (+45) when the command
+    # looks dangerous, comes with reconnaissance, or executes a file the package just wrote.
+    written_names = set()
+    for e in by_cat.get("FS_INTERNAL_WRITE", []) + by_cat.get("FS_EXTERNAL_WRITE", []):
+        path = str(e.get("detail", "")).rsplit(": ", 1)[-1].strip()
+        base = re.split(r"[\\/]", path)[-1]
+        if len(base) >= 3:
+            written_names.add(base)
+
+    def _runs_dropped_file(e: Dict[str, Any]) -> bool:
+        d = str(e.get("detail", ""))
+        return any(n in d for n in written_names)
+
+    dangerous_procs = [
+        e for e in proc_events
+        if has_recon_ctx
+        or DANGEROUS_SHELL_ARG_REGEX.search(str(e.get("detail", "")))
+        or _runs_dropped_file(e)
+    ]
+    if dangerous_procs:
         score += 45
-        sample_details = "; ".join([f"{e['api']}: {e['detail']}" for e in proc_events[:2]])
+        sample_details = "; ".join([f"{e['api']}: {e['detail']}" for e in dangerous_procs[:2]])
         findings.append({
             "layer": "Layer 3 - Behavioral Sandbox",
             "rule": "Runtime Child Process / Shell Spawn",
             "severity": "CRITICAL",
-            "detail": f"Intercepted {len(proc_events)} OS child process spawn(s) in sandbox ({sample_details})",
+            "detail": f"Intercepted {len(dangerous_procs)} suspicious OS child process spawn(s) in sandbox ({sample_details})",
+        })
+    elif proc_events:
+        score += 10
+        sample_details = "; ".join([f"{e['api']}: {e['detail']}" for e in proc_events[:2]])
+        findings.append({
+            "layer": "Layer 3 - Behavioral Sandbox",
+            "rule": "Runtime Child Process (benign-looking command)",
+            "severity": "LOW",
+            "detail": f"Intercepted {len(proc_events)} OS child process spawn(s) without dangerous arguments ({sample_details})",
         })
 
     fs_events = by_cat.get("FS_EXTERNAL_WRITE", []) + by_cat.get("FS_SENSITIVE_READ", [])
@@ -488,7 +517,7 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
 
     internal_write_events = by_cat.get("FS_INTERNAL_WRITE", [])
     eval_events = by_cat.get("RUNTIME_DYNAMIC_EVAL", [])
-    if internal_write_events and (eval_events or proc_events):
+    if internal_write_events and (eval_events or dangerous_procs):
         score += 35
         sample_details = "; ".join([f"{e['api']}: {e['detail']}" for e in internal_write_events[:2]])
         findings.append({
@@ -586,7 +615,7 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
         })
 
     has_recon = bool(os_events or env_events or env_enum_events or by_cat.get("FS_SENSITIVE_READ"))
-    has_exfil = bool(net_events or proc_events or by_cat.get("FS_EXTERNAL_WRITE"))
+    has_exfil = bool(net_events or dangerous_procs or by_cat.get("FS_EXTERNAL_WRITE"))
     if has_recon and has_exfil:
         score += 30
         findings.append({
