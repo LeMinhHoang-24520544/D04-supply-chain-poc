@@ -270,10 +270,16 @@ TRUSTED_DEPENDENCY_HOSTS = {
 # Concrete high-risk command patterns inside lifecycle scripts / referenced aux scripts
 SUSPICIOUS_SCRIPT_PATTERNS = [
     (
-        r"(?:(?<![A-Za-z0-9_./\\-])(?:curl|wget|netcat|ncat|socat|bitsadmin|certutil|mshta)(?![A-Za-z0-9_./\\-])(?:\s+|$)|"
+        r"(?:(?<![A-Za-z0-9_./\\-])(?:/(?:usr/(?:local/)?)?s?bin/)?(?:curl|wget|netcat|ncat|socat|bitsadmin|certutil|mshta)(?![A-Za-z0-9_./\\-])(?:\s+|$)|"
         r"(?:^|[;&|]\s*)fetch\s+(?:-[A-Za-z0-9-]+\s+)*https?://|"
         r"(?:^|[;&|]\s*)nc\s+(?:-[A-Za-z0-9]+\s+)*(?:[A-Za-z0-9.-]+\s+\d{1,5}\b|-[lec]\b))",
         "Remote network egress / LOLBin tool invoked in script",
+    ),
+    (
+        # nslookup/dig/host/ping whose argument embeds command output, e.g. a hostname
+        # piped through base64 into a subdomain: DNS exfiltration from an install hook.
+        r"(?<![A-Za-z0-9_.\\-])(?:/(?:usr/(?:local/)?)?s?bin/)?(?:nslookup|dig|host|ping)\s+[^;&|\n]*(?:\$\(|`)",
+        "DNS / ICMP lookup carrying command output (DNS exfiltration)",
     ),
     (
         r"(?<!\|)\|\s*(?!\|)(?:sh|bash|zsh|dash|ksh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|python\d?(?:\.\d+)?|perl|ruby|php|node|iex)\b",

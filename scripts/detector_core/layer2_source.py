@@ -1956,6 +1956,9 @@ def analyze_source_code_detailed(
 
         # 8. Semantically Verified Encoded Payload Artifact (+40 HIGH)
         has_explicit_decode_call = bool(re.search(r"\b(?:Buffer\.from|atob)\s*\(|\.reverse\s*\(", norm_code))
+        # A decoded plain URL counts only when this file can act on it (network call,
+        # process execution, eval). Exfil endpoints and decoded commands are flagged
+        # regardless of this context.
         has_b64_url_risk_ctx = bool(
             has_explicit_decode_call
             and (
@@ -1964,9 +1967,6 @@ def analyze_source_code_detailed(
                 or has_linked_decode_eval
                 or has_risky_vm_eval
                 or is_unsafe_cp
-                or obf_desc
-                or has_hard_l1_evidence
-                or is_install_ctx
             )
         )
         b64_flagged, b64_detail = inspect_encoded_strings(

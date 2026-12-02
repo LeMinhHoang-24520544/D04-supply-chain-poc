@@ -2146,7 +2146,9 @@ function executeTargetCode(fn) {
     } catch (err) {
         if (err && err.message === '__SANDBOX_EXIT_INTERCEPTED__') return;
         if (err && err.code === 'ERR_ACCESS_DENIED') {
-            recordEvent('SANDBOX_EVASION', 'NodePermissionModel', `Blocked unauthorized OS operation: ${err.message}`, 'HIGH');
+            // The permission model also denies harmless things (module resolution walking
+            // parent node_modules directories). Record for context; it is not evasion.
+            recordEvent('PERMISSION_DENIED', 'NodePermissionModel', `Blocked by Node permission model: ${err.message}`, 'INFO');
             return;
         }
         if (err instanceof ReferenceError && /\b(window|document|self|navigator|localStorage|sessionStorage|XMLHttpRequest|WebSocket)\b/.test(err.message)) {
@@ -2377,6 +2379,23 @@ function invokeExportedCallable(fn) {
 
 // Step A: Analyze and execute lifecycle hooks from package.json
 currentPhase = 'install';
+// A crash in target code must not throw away the events already observed.
+let telemetryFlushed = false;
+process.on('uncaughtException', (err) => {
+    try {
+        if (err && err.message === '__SANDBOX_EXIT_INTERCEPTED__') return;
+        recordEvent('RUNTIME_CRASH', 'process.uncaughtException',
+            `Target code crashed: ${String((err && (err.code || err.message)) || err).slice(0, 200)}`, 'INFO');
+    } catch (e) {}
+    finalizeTelemetry();
+});
+process.on('unhandledRejection', (reason) => {
+    try {
+        recordEvent('RUNTIME_CRASH', 'process.unhandledRejection',
+            `Unhandled promise rejection: ${String((reason && (reason.code || reason.message)) || reason).slice(0, 200)}`, 'INFO');
+    } catch (e) {}
+});
+
 const hooks = sandboxConfig.hooks || {};
 for (const [hookName, cmdStr] of Object.entries(hooks)) {
     emulateLifecycleScript(hookName, cmdStr);
@@ -2420,6 +2439,8 @@ for (const relOrAbsFile of targetFiles) {
 
 // Step C: Drain pending microtasks / Promises / nextTick / setImmediate (4 ticks, <20ms) before exit
 function finalizeTelemetry() {
+    if (telemetryFlushed) return;
+    telemetryFlushed = true;
     realStdoutWrite(TELEMETRY_PREFIX + JSON.stringify({
         package_dir: pkgDir,
         events_count: events.length,

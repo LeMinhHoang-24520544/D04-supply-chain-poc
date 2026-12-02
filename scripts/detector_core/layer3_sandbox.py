@@ -468,12 +468,6 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
         or by_cat.get("FS_SENSITIVE_READ")
         or _strong_os
     )
-    proc_events = [
-        e for e in by_cat.get("CHILD_PROCESS_SPAWN", [])
-        if e.get("phase") != "export_fuzz"
-        or has_recon_ctx
-        or DANGEROUS_SHELL_ARG_REGEX.search(str(e.get("detail", "")))
-    ]
     # A plain spawn (git --version, node-gyp, uname-less tool calls) is common in legitimate
     # packages, so it is only a capability (+10). It becomes CRITICAL (+45) when the command
     # looks dangerous, comes with reconnaissance, or executes a file the package just wrote.
@@ -488,6 +482,15 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
         d = str(e.get("detail", ""))
         return any(n in d for n in written_names)
 
+    # Spawns seen while fuzzing exports are kept only with recon, dangerous arguments, or
+    # when they execute a file the package just wrote (a dropper in any phase).
+    proc_events = [
+        e for e in by_cat.get("CHILD_PROCESS_SPAWN", [])
+        if e.get("phase") != "export_fuzz"
+        or has_recon_ctx
+        or DANGEROUS_SHELL_ARG_REGEX.search(str(e.get("detail", "")))
+        or _runs_dropped_file(e)
+    ]
     dangerous_procs = [
         e for e in proc_events
         if has_recon_ctx
@@ -538,25 +541,28 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
             "detail": f"Intercepted internal file write dropped alongside dynamic eval or process spawn ({sample_details})",
         })
 
+    # eval/new Function (template engines, polyfills) and reading config env vars (SDKs)
+    # are common in legitimate code. They are evidence only together with an action.
+    has_action = bool(net_events or dangerous_procs or fs_events)
     if eval_events:
-        score += 40
+        score += 40 if has_action else 10
         sample_details = "; ".join([e["detail"] for e in eval_events[:2]])
         findings.append({
             "layer": "Layer 3 - Behavioral Sandbox",
-            "rule": "Runtime Dynamic Code Evaluation",
-            "severity": "HIGH",
+            "rule": "Runtime Dynamic Code Evaluation" if has_action else "Runtime Dynamic Code Evaluation (no harmful follow-up)",
+            "severity": "HIGH" if has_action else "LOW",
             "detail": f"Intercepted runtime dynamic code execution ({sample_details})",
         })
 
     env_events = by_cat.get("ENV_HARVESTING", [])
     if env_events:
-        score += 35
+        score += 35 if has_action else 10
         sample_details = "; ".join([f"{e['api']}: {e['detail']}" for e in env_events[:2]])
         findings.append({
             "layer": "Layer 3 - Behavioral Sandbox",
-            "rule": "Runtime Credential / Environment Harvesting",
-            "severity": "HIGH",
-            "detail": f"Package harvested sensitive environment variables in sandbox ({sample_details})",
+            "rule": "Runtime Credential / Environment Harvesting" if has_action else "Runtime Sensitive Env Read (no harmful follow-up)",
+            "severity": "HIGH" if has_action else "LOW",
+            "detail": f"Package read sensitive environment variables in sandbox ({sample_details})",
         })
 
     env_enum_events = by_cat.get("ENV_ENUMERATION", [])
@@ -609,7 +615,7 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
         # The harness time-warps timers, so whatever a delayed payload does is still observed
         # and scored by the rules above. A long timer alone is common in legitimate code
         # (polling, cache expiry), so it only escalates when paired with harmful behaviour.
-        harmful = bool(net_events or dangerous_procs or fs_events or eval_events or env_events)
+        harmful = bool(has_action)
         score += 35 if harmful else 10
         sample_details = "; ".join([f"{e['api']}: {e['detail']}" for e in evasion_events[:2]])
         findings.append({
