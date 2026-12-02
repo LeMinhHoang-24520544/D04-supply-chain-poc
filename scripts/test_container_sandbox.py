@@ -176,3 +176,20 @@ def test_running_a_dropped_file_is_critical():
           _spawn("/tmp/stage2_a1.js", api="child_process.spawn")]
     score, findings = l3.score_sandbox_events(ev)
     assert any(f["rule"] == "Runtime Child Process / Shell Spawn" for f in findings) and score >= 85
+
+
+def test_long_timer_alone_is_low_but_escalates_with_harm():
+    timer = {"category": "SANDBOX_EVASION", "api": "setTimeout", "detail": "45000ms", "severity": "HIGH"}
+    assert l3.score_sandbox_events([timer, _spawn("git --version")])[0] < 35
+    assert l3.score_sandbox_events([timer, _spawn("curl http://127.0.0.1:9")])[0] >= 80
+
+
+def test_low_signals_do_not_stack_past_one_capability():
+    timer = {"category": "SANDBOX_EVASION", "api": "setTimeout", "detail": "45000ms", "severity": "HIGH"}
+    host = {"category": "OS_FINGERPRINTING", "api": "os.homedir", "detail": "home", "severity": "LOW"}
+    assert l3.score_sandbox_events([timer, _spawn("git --version"), host])[0] == 10
+
+
+def test_identity_recon_still_escalates_spawn():
+    who = {"category": "OS_FINGERPRINTING", "api": "os.userInfo", "detail": "user", "severity": "HIGH"}
+    assert l3.score_sandbox_events([who, _spawn("git --version")])[0] >= 35

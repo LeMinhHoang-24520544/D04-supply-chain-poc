@@ -453,11 +453,20 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
             "detail": f"Intercepted {len(net_events)} outbound network/DNS operation(s) in sandbox ({sample_details})",
         })
 
+    # A single low-value host query (os.homedir for a cache path, os.hostname) is common in
+    # legitimate code; only identity-grade or multi-API host recon counts as context.
+    _os_ev = by_cat.get("OS_FINGERPRINTING", [])
+    _strong_os = any(
+        e.get("api") in ("os.userInfo", "os.networkInterfaces")
+        or str(e.get("api", "")).endswith(".getServers")
+        or str(e.get("api", "")).startswith("shell:")
+        for e in _os_ev
+    ) or len({e.get("api") for e in _os_ev}) >= 2
     has_recon_ctx = bool(
         by_cat.get("ENV_HARVESTING")
         or by_cat.get("ENV_ENUMERATION")
         or by_cat.get("FS_SENSITIVE_READ")
-        or by_cat.get("OS_FINGERPRINTING")
+        or _strong_os
     )
     proc_events = [
         e for e in by_cat.get("CHILD_PROCESS_SPAWN", [])
@@ -595,12 +604,16 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
         })
     evasion_events = by_cat.get("SANDBOX_EVASION", [])
     if evasion_events:
-        score += 35
+        # The harness time-warps timers, so whatever a delayed payload does is still observed
+        # and scored by the rules above. A long timer alone is common in legitimate code
+        # (polling, cache expiry), so it only escalates when paired with harmful behaviour.
+        harmful = bool(net_events or dangerous_procs or fs_events or eval_events or env_events)
+        score += 35 if harmful else 10
         sample_details = "; ".join([f"{e['api']}: {e['detail']}" for e in evasion_events[:2]])
         findings.append({
             "layer": "Layer 3 - Behavioral Sandbox",
-            "rule": "Sleep / Delay / Sandbox Evasion Detected",
-            "severity": "HIGH",
+            "rule": "Sleep / Delay / Sandbox Evasion Detected" if harmful else "Long Timer (time-warped, no harmful follow-up)",
+            "severity": "HIGH" if harmful else "LOW",
             "detail": f"Intercepted sandbox evasion behavior ({sample_details})",
         })
 
@@ -624,6 +637,12 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
             "severity": "CRITICAL",
             "detail": "Correlated multi-stage behavior: Host/Credential Reconnaissance followed by External Exfiltration/Execution.",
         })
+
+    # Capability-only behaviour (every scored finding LOW: plain spawn, long timer, single
+    # host query) must not add up to a verdict on its own; cap Layer 3 at one capability.
+    scored = [f for f in findings if f.get("severity") != "INFO"]
+    if scored and all(f.get("severity") == "LOW" for f in scored):
+        score = min(score, 10)
 
     return score, findings
 
