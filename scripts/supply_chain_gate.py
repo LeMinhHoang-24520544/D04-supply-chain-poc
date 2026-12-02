@@ -16,19 +16,51 @@ import os
 import sys
 import argparse
 from typing import Optional
-from detector import SupplyChainDetector
+
+# The sandbox mode is read from D04_SANDBOX_MODE by detector_core.layer3_sandbox,
+# so it must be resolved before the detector does any scanning.
+from detector_core.layer3_sandbox import container_available, container_image  # noqa: E402
+from detector import SupplyChainDetector  # noqa: E402
+
+SANDBOX_CHOICES = ("auto", "container", "inprocess", "off")
+
+
+def resolve_sandbox(choice: str) -> str:
+    """Pick how Layer 3 runs on this machine. Returns container | inprocess | off.
+
+    auto      -> container when Docker and the sandbox image are available, otherwise
+                 static layers only (never silently runs untrusted code on the CI runner).
+    container -> required; abort if Docker / image missing.
+    inprocess -> legacy Node process on the host (JS-level hooks only; lab use).
+    off       -> Layer 1 + Layer 2 only.
+    """
+    if choice == "auto":
+        if container_available():
+            return "container"
+        print(f"[WARN] Docker or image '{container_image()}' unavailable: Layer 3 disabled, static layers only.")
+        return "off"
+    if choice == "container" and not container_available():
+        print(f"[ERROR] --sandbox container requested but Docker or image '{container_image()}' is unavailable.")
+        print(f"        Pull it once (online): docker pull {container_image()}")
+        sys.exit(2)
+    return choice
 
 
 def run_gate(
     target_dir: str,
     threshold: int = 35,
     tarball_path: Optional[str] = None,
-    expected_hash: Optional[str] = None
+    expected_hash: Optional[str] = None,
+    sandbox: Optional[str] = None,
 ) -> int:
+    if sandbox is not None:
+        os.environ["D04_SANDBOX_MODE"] = resolve_sandbox(sandbox)
+    mode = os.environ.get("D04_SANDBOX_MODE", "inprocess")
     print("=" * 70)
     print(" [CI/CD GATE] SUPPLY CHAIN PRE-INSTALL POLICY ENFORCER")
     print(f" Target Path          : {target_dir}")
     print(f" Policy Risk Threshold: {threshold}")
+    print(f" Layer 3 Sandbox      : {mode}" + (f" ({container_image()}, runtime {os.environ.get('D04_SANDBOX_RUNTIME') or 'runc'})" if mode == "container" else ""))
     if tarball_path:
         print(f" Artifact Tarball     : {tarball_path}")
     print("=" * 70)
@@ -72,6 +104,8 @@ if __name__ == "__main__":
     parser.add_argument("--threshold", type=int, default=35, help="Policy risk threshold (default: 35)")
     parser.add_argument("--tarball", type=str, default=None, help="Optional path to .tgz artifact for SHA-512 integrity check")
     parser.add_argument("--expected-hash", type=str, default=None, help="Expected sha512-... integrity hash for verification")
+    parser.add_argument("--sandbox", choices=SANDBOX_CHOICES, default="auto",
+                        help="How Layer 3 executes package code (default: auto = Docker container if available, else static only)")
     args = parser.parse_args()
 
-    sys.exit(run_gate(args.target, args.threshold, args.tarball, args.expected_hash))
+    sys.exit(run_gate(args.target, args.threshold, args.tarball, args.expected_hash, sandbox=args.sandbox))

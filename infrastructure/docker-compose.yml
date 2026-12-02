@@ -8,7 +8,8 @@ services:
       - ./verdaccio/config.yaml:/verdaccio/conf/config.yaml:ro
       - ./storage:/verdaccio/storage
     networks:
-      - lab-network
+      - lab-network   # internal: victim <-> registry only
+      - registry-ui   # only so port 4873 can be published to the host for the web UI
     restart: unless-stopped
 
   victim-consumer:
@@ -25,5 +26,10 @@ services:
     command: tail -f /dev/null
 
 networks:
+  # internal: true -> no default route / NAT, containers on it cannot reach the Internet
+  # or the host LAN. The victim is attached ONLY here, so a payload cannot phone home.
   lab-network:
+    driver: bridge
+    internal: true
+  registry-ui:
     driver: bridge

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess as _std_subproc
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .constants import (
@@ -30,7 +31,78 @@ from .shell_analyzer import (
 )
 
 SANDBOX_TELEMETRY_CACHE: Dict[str, List[Dict[str, Any]]] = {}
+# Per-run metadata (backend, image, runtime, wall time) for latency / provenance reporting.
+SANDBOX_RUN_INFO: Dict[str, Dict[str, Any]] = {}
 _NODE_PERMISSION_FLAGS: Optional[List[str]] = None
+
+# Sandbox isolation mode (environment variables, so benchmarks need no code change):
+#   D04_SANDBOX_MODE    = inprocess (default, legacy) | container | off
+#   D04_SANDBOX_IMAGE   = Docker image with Node >= 22 (default node:22-alpine)
+#   D04_SANDBOX_RUNTIME = optional OCI runtime, e.g. runsc for gVisor
+#   D04_SANDBOX_TIMEOUT = seconds the harness may run (default 2.0)
+SANDBOX_MODES = ("inprocess", "container", "off")
+
+
+def sandbox_mode() -> str:
+    m = os.environ.get("D04_SANDBOX_MODE", "inprocess").strip().lower()
+    return m if m in SANDBOX_MODES else "inprocess"
+
+
+def sandbox_timeout() -> float:
+    try:
+        return max(0.5, float(os.environ.get("D04_SANDBOX_TIMEOUT", "2.0")))
+    except ValueError:
+        return 2.0
+
+
+def container_image() -> str:
+    return os.environ.get("D04_SANDBOX_IMAGE", "node:22-alpine")
+
+
+def container_available(subprocess_mod=None) -> bool:
+    """True when Docker answers and the sandbox image is present locally (never pulls)."""
+    sp = subprocess_mod or _std_subproc
+    try:
+        r = sp.run(["docker", "image", "inspect", container_image()], capture_output=True, timeout=20)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def build_container_cmd(runner_path: str, pkg_dir: str, payload_json: str, name: str) -> List[str]:
+    """Disposable, network-less, read-only container; the harness runs inside it."""
+    runner_dir = os.path.dirname(os.path.abspath(runner_path))
+    inner = int(sandbox_timeout() + 0.999)
+    cmd = [
+        "docker", "run", "--rm", "--name", name,
+        "--network", "none",
+        "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+        "--tmpfs", "/home/sbx:rw,noexec,nosuid,size=8m",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", "128",
+        "--memory", "512m",
+        "--cpus", "1",
+        "--user", "1000:1000",
+        "-e", "HOME=/home/sbx",
+        "-e", "D04_PAYLOAD=" + payload_json,
+        "--mount", "type=bind,src=%s,dst=/sandbox,readonly" % runner_dir,
+        "--mount", "type=bind,src=%s,dst=/pkg,readonly" % os.path.abspath(pkg_dir),
+        "-w", "/pkg",
+    ]
+    runtime = os.environ.get("D04_SANDBOX_RUNTIME", "").strip()
+    if runtime:
+        cmd += ["--runtime", runtime]
+    decoys = ("mkdir -p $HOME/.ssh $HOME/.aws && "
+              "echo '//registry.npmjs.org/:_authToken=npm_D04DECOYTOKEN' > $HOME/.npmrc && "
+              "echo 'D04 DECOY KEY' > $HOME/.ssh/id_rsa && "
+              "printf '[default]\naws_access_key_id=AKIAD04DECOY\n' > $HOME/.aws/credentials && ")
+    cmd += [container_image(), "sh", "-c",
+            decoys + "exec timeout -s KILL %d node --no-warnings --permission "
+            "--allow-fs-read=/sandbox --allow-fs-read=/pkg /sandbox/%s /pkg \"$D04_PAYLOAD\""
+            % (inner, os.path.basename(runner_path))]
+    return cmd
 
 
 def _normalize_perm_paths(raw_paths: List[str]) -> List[str]:
@@ -264,31 +336,45 @@ def run_node_sandbox(
         SANDBOX_TELEMETRY_CACHE[cache_key] = []
         return []
 
+    mode = sandbox_mode()
     runner_abs = _normalize_perm_paths([sandbox_runner_path])[0]
     pkg_abs = _normalize_perm_paths([pkg_dir])[0]
     payload_json = json.dumps({"hooks": active_hooks, "files": target_files})
-    perm_flags = get_node_permission_flags(
-        subprocess_mod,
-        allowed_read_paths=[os.path.dirname(runner_abs), pkg_abs],
-    )
-    cmd = ["node"] + perm_flags + [
-        runner_abs,
-        pkg_abs,
-        payload_json,
-    ]
+    container_name = None
+    if mode == "container":
+        import uuid
+        container_name = "d04sbx-" + uuid.uuid4().hex[:12]
+        cmd = build_container_cmd(runner_abs, pkg_abs, payload_json, container_name)
+        run_timeout = sandbox_timeout() + 20.0  # container start-up; the harness itself is killed inside
+    else:
+        perm_flags = get_node_permission_flags(
+            subprocess_mod,
+            allowed_read_paths=[os.path.dirname(runner_abs), pkg_abs],
+        )
+        cmd = ["node"] + perm_flags + [
+            runner_abs,
+            pkg_abs,
+            payload_json,
+        ]
+        run_timeout = sandbox_timeout()
 
     events: List[Dict[str, Any]] = []
+    exited_cleanly = False
+    t0 = time.monotonic()
     try:
         run_kwargs: Dict[str, Any] = {
             "capture_output": True,
             "text": True,
             "encoding": "utf-8",
             "errors": "ignore",
-            "timeout": 2.0,
+            "timeout": run_timeout,
         }
-        if os.path.isdir(pkg_abs):
+        if os.path.isdir(pkg_abs) and mode != "container":
             run_kwargs["cwd"] = pkg_abs
         proc = subprocess_mod.run(cmd, **run_kwargs)
+        if mode == "container" and proc.returncode == 137:
+            raise _std_subproc.TimeoutExpired(cmd, run_timeout)
+        exited_cleanly = True
         stdout_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
         telemetry_line = None
         for line in reversed(stdout_lines):
@@ -300,7 +386,7 @@ def run_node_sandbox(
         if telemetry_line:
             data = json.loads(telemetry_line)
             events = data.get("events", [])
-    except getattr(subprocess_mod, "TimeoutExpired", _std_subproc.TimeoutExpired):
+    except (getattr(subprocess_mod, "TimeoutExpired", _std_subproc.TimeoutExpired), _std_subproc.TimeoutExpired):
         is_small_target = False
         if target_files and len(target_files) <= 2:
             try:
@@ -311,14 +397,30 @@ def run_node_sandbox(
             except OSError:
                 is_small_target = False
         if active_hooks or is_small_target:
+            # Recorded, NOT scored: a timeout depends on machine speed, so scoring it caused
+            # machine-dependent false positives on large legitimate packages.
             events = [{
-                "category": "SANDBOX_EVASION",
+                "category": "SANDBOX_TIMEOUT",
                 "api": "sandbox.timeout",
-                "detail": "Package execution timed out (>2.0s) in behavioral sandbox (infinite loop / stall evasion).",
-                "severity": "HIGH",
+                "detail": "Package execution exceeded %.1fs in the behavioural sandbox (recorded only, not scored)." % sandbox_timeout(),
+                "severity": "INFO",
             }]
     except Exception:
         events = []
+    finally:
+        # Killing the docker CLI on timeout / Ctrl+C does not stop the container in the
+        # daemon, so remove it explicitly unless it exited on its own (--rm handled it).
+        if container_name and not exited_cleanly:
+            try:
+                _std_subproc.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=30)
+            except Exception:
+                pass
+        SANDBOX_RUN_INFO[cache_key] = {
+            "backend": mode,
+            "image": container_image() if mode == "container" else None,
+            "runtime": (os.environ.get("D04_SANDBOX_RUNTIME", "").strip() or "runc") if mode == "container" else None,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
 
     SANDBOX_TELEMETRY_CACHE[cache_key] = events
     return events
@@ -455,6 +557,13 @@ def score_sandbox_events(events: List[Dict[str, Any]]) -> Tuple[int, List[Dict[s
                 "detail": f"Package queried host property via [{apis_str}]",
             })
 
+    if by_cat.get("SANDBOX_TIMEOUT"):
+        findings.append({
+            "layer": "Layer 3 - Behavioral Sandbox",
+            "rule": "Sandbox Timeout",
+            "severity": "INFO",
+            "detail": by_cat["SANDBOX_TIMEOUT"][0].get("detail", ""),
+        })
     evasion_events = by_cat.get("SANDBOX_EVASION", [])
     if evasion_events:
         score += 35
@@ -541,6 +650,13 @@ def analyze_behavioral_sandbox(
     events_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     """Layer 3 orchestration calling `run_sandbox_fn` (preserves `_run_node_sandbox` monkeypatching)."""
+    if sandbox_mode() == "off":
+        return 0, [{
+            "layer": "Layer 3 - Behavioral Sandbox",
+            "rule": "Sandbox Disabled",
+            "severity": "INFO",
+            "detail": "Layer 3 not executed (D04_SANDBOX_MODE=off): static layers only.",
+        }]
     active_hooks, target_files = collect_sandbox_targets(
         pkg_dir,
         manifest,

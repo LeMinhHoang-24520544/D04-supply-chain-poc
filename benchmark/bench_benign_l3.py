@@ -13,8 +13,11 @@ The script refuses to run when these conditions are not met. There is no overrid
   python3 benchmark/bench_benign_l3.py fetch --map ben_map.csv --split split.json
   python3 benchmark/bench_benign_l3.py fetch --records hook_benign_stress.json --tag hook
   # offline
-  python3 benchmark/bench_benign_l3.py run --tag popular
+  python3 benchmark/bench_benign_l3.py run --tag popular                       # Layer 3 in Docker (default)
+  python3 benchmark/bench_benign_l3.py run --tag popular --sandbox inprocess   # legacy, for latency comparison
   python3 benchmark/bench_benign_l3.py run --tag hook
+
+Container mode needs the image pulled once while online: docker pull node:22-alpine
 
 ben_map.csv (pkg_id,name,version) and split.json contain names only, no package contents.
 Measurement only: do not tune rules on the TEST half.
@@ -129,8 +132,8 @@ def cmd_fetch(a):
         items = [("%s-%04d" % (a.tag, i), r["name"], r["version"]) for i, r in enumerate(recs)]
     elif a.map:
         items = [(r["pkg_id"], r["name"], r["version"]) for r in csv.DictReader(open(a.map, encoding="utf-8"))]
-        if not all(i[0].startswith("ben-") for i in items):
-            die("ben_map.csv co pkg_id khong phai 'ben-': chi nhan goi sach.")
+        if not all(i[0].startswith("ben") for i in items):
+            die("ben_map.csv co pkg_id khong bat dau bang 'ben': chi nhan goi sach.")
     else:
         die("can --map hoac --records.")
     split = json.load(open(a.split)) if a.split else {}
@@ -164,9 +167,19 @@ def cmd_run(a):
     check_clean_vm()
     if online():
         die("may ao con Internet. Ngat mang truoc.")
-    node = subprocess.run(["node", "-v"], capture_output=True, text=True).stdout.strip()
-    if not node or int(node.lstrip("v").split(".")[0]) < 22:
-        die("can Node >= 22 (dang co %r)." % node)
+    os.environ["D04_SANDBOX_MODE"] = a.sandbox
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    from detector_core import layer3_sandbox as L3
+    if a.sandbox == "container":
+        if not L3.container_available():
+            die("thieu Docker hoac image %s (docker pull khi con mang)." % L3.container_image())
+        node = subprocess.run(["docker", "run", "--rm", "--network", "none", L3.container_image(), "node", "-v"],
+                              capture_output=True, text=True).stdout.strip()
+        node = "%s in %s (runtime %s)" % (node, L3.container_image(), os.environ.get("D04_SANDBOX_RUNTIME") or "runc")
+    else:
+        node = subprocess.run(["node", "-v"], capture_output=True, text=True).stdout.strip()
+        if not node or int(node.lstrip("v").split(".")[0]) < 22:
+            die("can Node >= 22 (dang co %r)." % node)
     out = os.path.join(a.data, a.tag)
     man = json.load(open(os.path.join(out, "manifest.json")))
     pk = man["packages"]
@@ -175,7 +188,6 @@ def cmd_run(a):
     if subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--", "scripts"], capture_output=True, text=True).stdout.strip():
         die("thu muc scripts/ dang co thay doi chua commit.")
 
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import detector as D
     stat = {"spawned": 0, "timeout": 0, "nonzero": 0, "no_telemetry": 0}
     cur = {}
@@ -186,7 +198,8 @@ def cmd_run(a):
         if is_l3:
             stat["spawned"] += 1
             cur["spawned"] = True
-            k.setdefault("env", {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent", "LANG": "C.UTF-8"})
+            if a.sandbox == "inprocess":  # container: the docker CLI needs its env; isolation is inside
+                k.setdefault("env", {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent", "LANG": "C.UTF-8"})
         try:
             r = real_run(cmd, *x, **k)
         except subprocess.TimeoutExpired:
@@ -194,7 +207,10 @@ def cmd_run(a):
                 stat["timeout"] += 1
                 cur["timeout"] = True
             raise
-        if is_l3:
+        if is_l3 and r.returncode == 137:  # container killed by the inner timeout
+            stat["timeout"] += 1
+            cur["timeout"] = True
+        elif is_l3:
             if r.returncode != 0:
                 stat["nonzero"] += 1
             if D.TELEMETRY_PREFIX not in (r.stdout or ""):
@@ -232,7 +248,7 @@ def cmd_run(a):
         if i % 50 == 0 or i == len(ids):
             print("  %d/%d (%.0fs)" % (i, len(ids), time.perf_counter() - t0), flush=True)
 
-    print("\ncommit %s, scripts/ khoa o %s, node %s, VM %s, nguong %d" % (commit, frozen, node, virt(), a.threshold))
+    print("\ncommit %s, scripts/ khoa o %s, sandbox %s, node %s, VM %s, nguong %d" % (commit, frozen, a.sandbox, node, virt(), a.threshold))
     for grp in sorted({r["split"] for r in recs}) + (["TAT CA"] if len({r["split"] for r in recs}) > 1 else []):
         rs = [r for r in recs if grp in ("TAT CA", r["split"])]
         n = len(rs)
@@ -246,9 +262,9 @@ def cmd_run(a):
     print("  Hop cat duoc khoi chay: %d, het gio: %d, thoat khac 0: %d, khong co telemetry: %d" % (stat["spawned"], stat["timeout"], stat["nonzero"], stat["no_telemetry"]))
     print("  ERROR: %d" % sum(r["verdict"] == "ERROR" for r in recs))
     print("  Do tre TB %.0f, trung vi %.0f, p95 %.0f ms/goi" % (statistics.mean(lat), statistics.median(lat), lat[int(.95 * (len(lat) - 1))]))
-    res = os.path.join(ROOT, "logs", "benign_l3_%s.json" % a.tag)
+    res = os.path.join(ROOT, "logs", "benign_l3_%s_%s.json" % (a.tag, a.sandbox))
     os.makedirs(os.path.dirname(res), exist_ok=True)
-    json.dump({"commit": commit, "scripts_commit": frozen, "node": node, "threshold": a.threshold, "sandbox": stat, "records": recs}, open(res, "w"), indent=1)
+    json.dump({"commit": commit, "scripts_commit": frozen, "node": node, "sandbox_mode": a.sandbox, "threshold": a.threshold, "sandbox": stat, "records": recs}, open(res, "w"), indent=1)
     print("Da ghi", os.path.abspath(res))
 
 
@@ -264,6 +280,7 @@ def main():
     r.add_argument("--tag", default="popular")
     r.add_argument("--threshold", type=int, default=35)
     r.add_argument("--limit", type=int, default=0)
+    r.add_argument("--sandbox", choices=("container", "inprocess"), default="container")
     for p in (f, r):
         p.add_argument("--data", default=os.path.join(ROOT, "benign_l3_data"))
     a = ap.parse_args()

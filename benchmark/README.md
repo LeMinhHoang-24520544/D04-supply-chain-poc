@@ -31,11 +31,11 @@ Mẫu độc **không** nằm trong repo. Chỉ làm trong VM Ubuntu cô lập, 
    ```
 2. Giải nén mẫu độc (mật khẩu zip là `infected`): `bash benchmark/extract_malicious.sh`
 3. Tải 500 gói sạch phổ biến: `python3 benchmark/get_benign.py` (tải `.tgz` trực tiếp, không chạy script cài đặt; kết quả phụ thuộc thời điểm tải).
-4. Dựng nhãn và chạy đánh giá (mất khoảng 16 phút):
+4. Dựng nhãn rồi đánh giá **chỉ bằng Layer 1+2** với `bench_real.py` (mục dưới):
    ```bash
    python3 benchmark/make_gt.py
-   cd scripts && python3 evaluate.py --dataset ~/d04_real/combined --log ~/d04_real/logs/telemetry_real.json
    ```
+   Không chạy `scripts/evaluate.py` hay bất kỳ lệnh nào bật Layer 3 trên `~/d04_real/combined`: thư mục này chứa mã độc thật.
 5. Phân tích ngưỡng và đóng góp từng lớp: `python3 benchmark/analyze.py`
 
 ## Benchmark tĩnh cho detector hiện tại (dev/test)
@@ -52,6 +52,17 @@ python3 benchmark/dataset_stats.py --latex                    # thống kê dữ
 ```
 
 Đầu ra của `bench_real.py` nằm ở `~/d04_real/logs/` (`<tag>_dev.json`, `<tag>_test.json`, `fp_<tag>_dev.csv`, `fn_<tag>_dev.csv`); đầu ra của `bench_hook_benign.py` nằm ở `logs/` (`<tag>.json`, `<tag>_fp.csv`).
+
+## Layer 3 trên dữ liệu an toàn
+
+Layer 3 chỉ chạy trên bộ né tránh, bộ giữ kín (gói tổng hợp vô hại) và gói sạch thật, mặc định trong container Docker dùng một lần (`--network none`, chỉ đọc, bỏ quyền, giới hạn tài nguyên). Chọn cách chạy bằng biến `D04_SANDBOX_MODE=container|inprocess|off`.
+
+```bash
+docker pull node:22-alpine                                                     # một lần, khi còn mạng
+D04_SANDBOX_MODE=container python3 benchmark/evasion/run_evasion.py --dataset ./generated_evasion --label container
+D04_SANDBOX_MODE=container python3 benchmark/heldout/run_heldout.py --dataset ./generated_heldout
+python3 benchmark/bench_benign_l3.py run --tag popular                         # gói sạch thật, VM sạch, đã ngắt mạng
+```
 
 ## Hạn chế
 

@@ -112,6 +112,13 @@ if [ "${READY}" -ne 1 ]; then
 fi
 echo "[+] Air-gapped Verdaccio is UP and reachable from victim-consumer."
 
+echo "[*] Verifying victim-consumer has NO Internet egress (lab-network is internal)..."
+if docker exec victim-consumer curl -sS -m 5 -o /dev/null "https://registry.npmjs.org/" >/dev/null 2>&1; then
+  echo "[!] ERROR: victim-consumer can reach the Internet. Refusing to continue."
+  exit 1
+fi
+echo "[+] Egress blocked: victim-consumer cannot reach registry.npmjs.org."
+
 banner "STEP 2: AUTHENTICATING & PUBLISHING PACKAGES TO LOCAL REGISTRY"
 AUTH_TOKEN="$(docker exec victim-consumer bash -c '
   RESP=$(curl -sS -X PUT \
