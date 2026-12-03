@@ -40,3 +40,12 @@ Trên container, `uit-core-auth` và `uit-marker-lifecycle` thấp hơn số Win
 vì marker ghi vào `/tmp` (giờ là `FS_TEMP_WRITE`), nhưng vẫn MALICIOUS.
 
 Đây là số dev (đã nhìn khi sửa), không phải số mù.
+
+## detector-v2.1 (chỉ sửa phần in báo cáo, detector không đổi)
+
+Lượt chạy heldout v3 đầu tiên trên tag `detector-v2` bị crash ở **phần in báo cáo**
+của `benchmark/heldout/run_heldout.py`. Heldout v3 có kiểu che giấu chỉ dùng cho bản độc,
+nên nhóm "sạch" của kiểu đó rỗng và phép tính tỉ lệ chia cho 0. Kết quả chưa được ghi ra file.
+Bản v2.1 bỏ qua nhóm rỗng khi in (thêm 2 dòng). `git diff detector-v2 detector-v2.1 -- scripts/`
+rỗng: các lớp phát hiện giống hệt, nên chạy lại cho ra đúng số đã in trước khi crash
+(theo gói, quét tĩnh: 72/120 gói độc, 6/120 gói sạch báo nhầm).

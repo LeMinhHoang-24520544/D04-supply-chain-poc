@@ -86,6 +86,8 @@ def main():
     def show(name, sel):
         s = rate(sel, "static")
         f = rate(sel, "risk")
+        if s[1] == 0:  # e.g. a concealment used only by malicious templates: no benign group
+            return
         lo, hi = wilson(*s)
         txt = "  %-26s L1+L2: %2d/%2d (%5.1f%%, 95%% %4.1f-%4.1f)" % (name, s[0], s[1], 100 * s[0] / s[1], 100 * lo, 100 * hi)
         if not args.static_only:
